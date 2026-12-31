@@ -4,6 +4,10 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.graphics.*
+import android.hardware.camera2.CaptureRequest
+import android.util.Range
+import androidx.camera.camera2.interop.Camera2Interop
+import com.google.mediapipe.tasks.core.Delegate
 import android.hardware.display.DisplayManager
 import android.os.SystemClock
 import android.view.*
@@ -96,29 +100,44 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
         )
         params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         overlay = Overlay(this).also { getSystemService(WindowManager::class.java).addView(it, params) }
-        landmarker = HandLandmarker.createFromOptions(
-            this,
-            HandLandmarker.HandLandmarkerOptions.builder()
-                .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
-                .setRunningMode(RunningMode.VIDEO)
-                .setNumHands(1)
-                .setMinHandDetectionConfidence(0.7f)
-                .setMinHandPresenceConfidence(0.7f)
-                .setMinTrackingConfidence(0.6f)
-                .build()
-        )
+        worker.execute { createLandmarker(true) } // GPU ต้องสร้างและใช้บน thread เดียวกัน
         registry.currentState = Lifecycle.State.RESUMED
         Choreographer.getInstance().postFrameCallback(this)
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
-            val a = ImageAnalysis.Builder()
+            val builder = ImageAnalysis.Builder()
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
+            // ล็อก 30 FPS กันกล้องลดเฟรมเองในที่แสงน้อย
+            Camera2Interop.Extender(builder)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(30, 30))
+            val a = builder.build()
             analysis = a
             a.setAnalyzer(worker, ::analyze)
             future.get().bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, a)
         }, mainExecutor)
+    }
+
+    private var gpu = false
+
+    private fun createLandmarker(useGpu: Boolean) {
+        try {
+            landmarker = HandLandmarker.createFromOptions(
+                this,
+                HandLandmarker.HandLandmarkerOptions.builder()
+                    .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task")
+                        .setDelegate(if (useGpu) Delegate.GPU else Delegate.CPU).build())
+                    .setRunningMode(RunningMode.VIDEO)
+                    .setNumHands(1)
+                    .setMinHandDetectionConfidence(0.6f)
+                    .setMinHandPresenceConfidence(0.6f)
+                    .setMinTrackingConfidence(0.5f)
+                    .build()
+            )
+            gpu = useGpu
+        } catch (e: Exception) {
+            if (useGpu) createLandmarker(false) else throw e
+        }
     }
 
     private fun screen(): Point {
@@ -141,14 +160,19 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
         val raw = image.toBitmap()
         image.close()
         val frame = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
-        val result = landmarker?.detectForVideo(BitmapImageBuilder(frame).build(), time) ?: return
+        val result = try {
+            landmarker?.detectForVideo(BitmapImageBuilder(frame).build(), time) ?: return
+        } catch (e: Exception) {
+            if (gpu) { landmarker?.close(); createLandmarker(false) }
+            return
+        }
         val ms = SystemClock.uptimeMillis() - time
         val hand = result.landmarks().firstOrNull()
 
         var px = -1f
         var py = -1f
         var state: Boolean? = null
-        val text = mutableListOf("FPS ${(1 / dt).toInt()}  ประมวลผล ${ms}ms", "ภาพ ${frame.width}x${frame.height}")
+        val text = mutableListOf("FPS ${(1 / dt).toInt()}  ประมวลผล ${ms}ms ${if (gpu) "GPU" else "CPU"}", "ภาพ ${frame.width}x${frame.height}")
 
         if (hand == null) {
             pose = 0
@@ -167,15 +191,15 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
             val ratio = dist(4, 8) / palm
             // นับนิ้วกลาง นาง ก้อย ที่เหยียด (กำมือ = 0)
             val open = listOf(12 to 10, 16 to 14, 20 to 18).count { dist(0, it.first) > dist(0, it.second) * 1.1f }
-            val on = 0.15f + prefs.getInt("pinch", 40) * 0.0025f
+            val on = 0.2f + prefs.getInt("pinch", 40) * 0.0025f
             val valid = seen >= 3 && palm > frame.height * 0.07f
 
             if (!pinch) {
-                pinchCount = if (valid && ratio < on && open >= 2) pinchCount + 1 else 0
+                pinchCount = if (valid && ratio < on && open >= 1) pinchCount + 1 else 0
                 if (pinchCount >= 2) { pinch = true; openCount = 0 }
             } else {
-                openCount = if (ratio > on + 0.2f) openCount + 1 else 0
-                if (openCount >= 4) { pinch = false; pinchCount = 0 }
+                openCount = if (ratio > on + 0.15f) openCount + 1 else 0
+                if (openCount >= 3) { pinch = false; pinchCount = 0 }
             }
             if (valid) {
                 val cut = 3f - prefs.getInt("smooth", 50) * 0.027f
@@ -201,7 +225,7 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
             }
             text.add("ท่า: " + listOf("-", "กำมือ", "สองนิ้ว")[pose])
             text.add("จีบ %.2f (ติดเมื่อ < %.2f)".format(ratio, on))
-            text.add("นิ้วเหยียด $open/3 (ต้อง 2)")
+            text.add("นิ้วเหยียด $open/3 (ต้อง 1)")
             text.add("ขนาดมือ ${palm.toInt()}px  มั่นใจซ้าย/ขวา %.2f".format(score))
             text.add(if (valid) "สถานะ: ${if (pinch) "จีบ" else "ปล่อย"}" else "รอยืนยันมือ / มือเล็กเกิน")
         }
@@ -227,7 +251,7 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
             note("กด (${x.toInt()}, ${y.toInt()})")
         } else if (!p && down) {
             down = false
-            if (stroke == null && !busy) tap() else note("ปล่อย")
+            if (stroke == null && !busy) release() else note("ปล่อย")
         }
     }
 
@@ -250,8 +274,7 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
         val old = stroke
         val slop = 24 * resources.displayMetrics.density
         // จีบสั้น ๆ จะส่งเป็นคลิกตอนปล่อย; เริ่มกดค้างเมื่อขยับหรือจีบเกินครึ่งวินาที
-        if (old == null && (!down || (hypot(x - downX, y - downY) <= slop &&
-                    SystemClock.uptimeMillis() - downAt < 500))) return
+        if (old == null && (!down || SystemClock.uptimeMillis() - downAt < 450)) return
         if (old != null && !dragging && hypot(x - downX, y - downY) > slop) { dragging = true; note("เริ่มลาก") }
         val s = screen()
         val nx = if (dragging) x.coerceIn(0f, s.x - 2f) else downX.coerceIn(0f, s.x - 2f)
@@ -278,6 +301,26 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
 
     // ถ้าท่าทางล้มเหลว ต้องปล่อยจีบก่อนจึงกดใหม่ได้ (กันสีกระพริบรัว ๆ)
     private fun fail(why: String) { busy = false; stroke = null; down = false; blocked = true; note(why) }
+
+    // ปล่อยเร็ว: ขยับไกล = ปัด, ไม่ขยับ = คลิก
+    private fun release() {
+        val dx = tx - downX
+        val dy = ty - downY
+        val moved = hypot(dx, dy)
+        if (moved < 40 * resources.displayMetrics.density) { tap(); return }
+        val s = screen()
+        // ยืดระยะปัดให้ยาวพอเลื่อนฟีด
+        val k = max(1f, min(s.x, s.y) * 0.5f / moved)
+        val path = Path().apply {
+            moveTo(downX.coerceIn(0f, s.x - 2f), downY.coerceIn(0f, s.y - 2f))
+            lineTo((downX + dx * k).coerceIn(0f, s.x - 2f), (downY + dy * k).coerceIn(0f, s.y - 2f))
+        }
+        val ok = dispatchGesture(
+            GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 120)).build(), null, null
+        )
+        note(if (ok) "ปัด" else "ปัดไม่สำเร็จ")
+    }
 
     private fun tap() {
         val path = Path().apply { moveTo(downX.coerceAtLeast(0f), downY.coerceAtLeast(0f)) }
