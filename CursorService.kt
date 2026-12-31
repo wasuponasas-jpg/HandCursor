@@ -69,6 +69,8 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
     private var dragging = false
     private var downX = 0f
     private var downY = 0f
+    private var downAt = 0L
+    private var blocked = false
     private var lastX = 0f
     private var lastY = 0f
     private var stroke: GestureDescription.StrokeDescription? = null
@@ -148,7 +150,7 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
         if (hand == null) {
             seen = 0
             pinchCount = 0
-            if (++lost > 5) { pinch = false; state = false; fx.reset(); fy.reset() }
+            if (++lost > 10) { pinch = false; state = false; fx.reset(); fy.reset() }
             text.add("ไม่พบมือ ($lost เฟรม)")
         } else {
             lost = 0
@@ -168,8 +170,8 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
                 pinchCount = if (valid && ratio < on && open >= 2) pinchCount + 1 else 0
                 if (pinchCount >= 2) { pinch = true; openCount = 0 }
             } else {
-                openCount = if (ratio > on + 0.15f) openCount + 1 else 0
-                if (openCount >= 2) { pinch = false; pinchCount = 0 }
+                openCount = if (ratio > on + 0.2f) openCount + 1 else 0
+                if (openCount >= 4) { pinch = false; pinchCount = 0 }
             }
             if (valid) {
                 val cut = 3f - prefs.getInt("smooth", 50) * 0.027f
@@ -199,12 +201,13 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
             ty = data.py * (s.y - 1)
         }
         val p = data.pinch ?: return
-        if (p && !down) {
-            down = true; dragging = false; downX = x; downY = y
+        if (!p) blocked = false
+        if (p && !down && !blocked) {
+            down = true; dragging = false; downX = x; downY = y; downAt = SystemClock.uptimeMillis()
             note("กด (${x.toInt()}, ${y.toInt()})")
         } else if (!p && down) {
             down = false
-            note(if (dragging) "ปล่อยการลาก" else "คลิก/กดค้าง")
+            if (stroke == null && !busy) tap() else note("ปล่อย")
         }
     }
 
@@ -225,8 +228,10 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
     private fun pump() {
         if (busy) return
         val old = stroke
-        if (old == null && !down) return
         val slop = 24 * resources.displayMetrics.density
+        // จีบสั้น ๆ จะส่งเป็นคลิกตอนปล่อย; เริ่มกดค้างเมื่อขยับหรือจีบเกินครึ่งวินาที
+        if (old == null && (!down || (hypot(x - downX, y - downY) <= slop &&
+                    SystemClock.uptimeMillis() - downAt < 500))) return
         if (old != null && !dragging && hypot(x - downX, y - downY) > slop) { dragging = true; note("เริ่มลาก") }
         val s = screen()
         val nx = if (dragging) x.coerceIn(0f, s.x - 2f) else downX.coerceIn(0f, s.x - 2f)
@@ -251,7 +256,17 @@ class CursorService : AccessibilityService(), LifecycleOwner, Choreographer.Fram
         if (!ok) fail("ส่งท่าทางไม่สำเร็จ")
     }
 
-    private fun fail(why: String) { busy = false; stroke = null; down = false; note(why) }
+    // ถ้าท่าทางล้มเหลว ต้องปล่อยจีบก่อนจึงกดใหม่ได้ (กันสีกระพริบรัว ๆ)
+    private fun fail(why: String) { busy = false; stroke = null; down = false; blocked = true; note(why) }
+
+    private fun tap() {
+        val path = Path().apply { moveTo(downX.coerceAtLeast(0f), downY.coerceAtLeast(0f)) }
+        val ok = dispatchGesture(
+            GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 60)).build(), null, null
+        )
+        note(if (ok) "คลิก" else "คลิกไม่สำเร็จ")
+    }
 
     private fun note(s: String) {
         log.addLast(s)
